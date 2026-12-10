@@ -24,6 +24,11 @@ jobs:
             sudo setfacl -m "u:$(id -u):rw" /dev/kvm
           fi
           test -r /dev/kvm && test -w /dev/kvm
+          # The SDK emulator links these Ubuntu runtime libraries before audio is disabled.
+          sudo apt-get -q -o Acquire::Retries=3 update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 install -y --no-install-recommends \
+            libpulse0 libasound2t64 libnss3 libgl1 libegl1 libvulkan1 libfontconfig1 \
+            libx11-xcb1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0
           manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$manager" --sdk_root="$ANDROID_HOME" --install "emulator" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "$IMAGE"
           img="$ANDROID_HOME/system-images/android-36/google_apis_ps16k/x86_64"
