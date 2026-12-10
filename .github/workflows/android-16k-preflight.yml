@@ -1,0 +1,168 @@
+name: Android 16 KiB emulator preflight
+"on":
+  push:
+    branches: [qa/android-16k-preflight-20261210]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE: system-images;android-36;google_apis_ps16k;x86_64
+    steps:
+      - name: Check KVM and provision the Google image
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Runner: %s / %s; image: %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$ImageOS" "$ImageVersion"
+          free -m
+          df -h "$ANDROID_HOME" "$RUNNER_TEMP"
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$manager" --sdk_root="$ANDROID_HOME" --install "emulator" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "$IMAGE"
+          img="$ANDROID_HOME/system-images/android-36/google_apis_ps16k/x86_64"
+          grep -E '^Pkg.Revision|^AndroidVersion.ApiLevel|^SystemImage.Abi|^SystemImage.TagId' "$img/source.properties"
+          test -f "$img/system.img"
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          df -h "$ANDROID_HOME" "$RUNNER_TEMP"
+
+      - name: Build a disposable ARM64-only JNI probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/page-probe"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          platform="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p "$dir"/{classes,dex,lib/arm64-v8a}
+          cd "$dir"
+          # Select an installed stable NDK; compile for the guest, not the runner.
+          ndk="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$toolchain/aarch64-linux-android29-clang"
+          grep '^Pkg.Revision' "$ndk/source.properties"
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.pagesizeprobe" android:versionCode="1" android:versionName="1">
+            <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36"/>
+            <application android:label="Page size probe" android:allowBackup="false" android:extractNativeLibs="false">
+              <activity android:name=".ProbeActivity" android:exported="true"/>
+            </application>
+          </manifest>
+          XML
+          cat > ProbeActivity.java <<'JAVA'
+          package org.example.pagesizeprobe;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.util.Log;
+          public final class ProbeActivity extends Activity {
+              private static native long nativePageBytes();
+              @Override public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  System.loadLibrary("pageprobe");
+                  Log.i("Arm64PageProbe", "JNI_PAGE_BYTES=" + nativePageBytes());
+              }
+          }
+          JAVA
+          cat > probe.c <<'C'
+          #include <jni.h>
+          #include <unistd.h>
+          #ifndef __aarch64__
+          #error The probe must be compiled for ARM64.
+          #endif
+          JNIEXPORT jlong JNICALL
+          Java_org_example_pagesizeprobe_ProbeActivity_nativePageBytes(JNIEnv *env, jclass cls) {
+              (void)env;
+              (void)cls;
+              return (jlong)sysconf(_SC_PAGESIZE);
+          }
+          C
+          "$toolchain/aarch64-linux-android29-clang" -O2 -fPIC -shared probe.c -o lib/arm64-v8a/libpageprobe.so \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-soname,libpageprobe.so
+          "$toolchain/llvm-readelf" -h lib/arm64-v8a/libpageprobe.so | grep 'Machine:.*AArch64'
+          javac --release 8 -cp "$platform" -d classes ProbeActivity.java
+          "$bt/d8" --min-api 29 --lib "$platform" --output dex classes/org/example/pagesizeprobe/ProbeActivity.class
+          "$bt/aapt2" link -o base.apk -I "$platform" --manifest AndroidManifest.xml
+          cp dex/classes.dex .
+          zip -q -0 base.apk classes.dex lib/arm64-v8a/libpageprobe.so
+          "$bt/zipalign" -P 16 -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore ephemeral.p12 -storetype PKCS12 -storepass sampleonly -keypass sampleonly \
+            -alias probe -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Disposable Android Probe'
+          "$bt/apksigner" sign --ks ephemeral.p12 --ks-pass pass:sampleonly --key-pass pass:sampleonly --out probe.apk aligned.apk
+          "$bt/apksigner" verify probe.apk
+          "$bt/zipalign" -c -P 16 4 probe.apk
+
+      - name: Boot, install and observe the native page size
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/page-probe-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          avd=PageSizeProbe
+          serial=emulator-5556
+          printf 'no\n' | "$avdmanager" create avd --force --name "$avd" --package "$IMAGE"
+          config="$ANDROID_AVD_HOME/$avd.avd/config.ini"
+          python3 - "$config" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          updates = {"hw.lcd.width": "480", "hw.lcd.height": "854", "hw.lcd.density": "160",
+                     "hw.ramSize": "2560", "hw.cpu.ncore": "2", "disk.dataPartition.size": "3G",
+                     "hw.camera.back": "none", "hw.camera.front": "none", "hw.gpu.enabled": "yes"}
+          lines = [line for line in path.read_text().splitlines() if line.partition("=")[0].strip() not in updates]
+          path.write_text("\n".join(lines + [f"{k}={v}" for k, v in updates.items()]) + "\n")
+          PY
+          df -h "$ANDROID_AVD_HOME"
+          "$adb" start-server
+          "$emulator" -avd "$avd" -port 5556 -no-window -no-audio -no-boot-anim -no-snapshot \
+            -memory 2560 -cores 2 -accel on -gpu swiftshader -feature -Vulkan \
+            > "$RUNNER_TEMP/page-probe-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            rc=$?
+            if (( rc != 0 )); then
+              tail -n 70 "$RUNNER_TEMP/page-probe-emulator.log" || true
+              timeout 8 "$adb" -s "$serial" logcat -d -t 120 -s 'Arm64PageProbe:I' 'AndroidRuntime:E' '*:S' || true
+            fi
+            timeout 8 "$adb" -s "$serial" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          until_time=$((SECONDS + 720))
+          booted=""
+          while (( SECONDS < until_time )); do
+            kill -0 "$emulator_pid"
+            booted="$(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$booted" == 1 ]]; then break; fi
+            sleep 3
+          done
+          test "$booted" = 1
+          page="$(timeout 15 "$adb" -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')"
+          abis="$(timeout 15 "$adb" -s "$serial" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          bridge="$(timeout 15 "$adb" -s "$serial" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+          printf 'Guest page size: %s\nGuest ABIs: %s\nNative bridge: %s\n' "$page" "$abis" "$bridge"
+          test "$page" = 16384
+          [[ ",$abis," == *,arm64-v8a,* ]]
+          timeout 150 "$adb" -s "$serial" install "$RUNNER_TEMP/page-probe/probe.apk"
+          timeout 15 "$adb" -s "$serial" logcat -c
+          launch="$(timeout 90 "$adb" -s "$serial" shell am start -W -n org.example.pagesizeprobe/.ProbeActivity)"
+          printf '%s\n' "$launch"
+          until_time=$((SECONDS + 45))
+          marker=""
+          while (( SECONDS < until_time )); do
+            log="$(timeout 10 "$adb" -s "$serial" logcat -d -v brief -s 'Arm64PageProbe:I' '*:S' | tr -d '\r')"
+            marker="$(printf '%s\n' "$log" | grep 'JNI_PAGE_BYTES=16384$' || true)"
+            if [[ -n "$marker" ]]; then break; fi
+            sleep 1
+          done
+          test -n "$marker"
+          printf '%s\n' "$marker"
+          printf 'Guest page size: %s bytes. The installed ARM64-only JNI app returned 16384 bytes.\n' "$page" >> "$GITHUB_STEP_SUMMARY"
