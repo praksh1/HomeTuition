@@ -109,15 +109,16 @@ jobs:
           import sys
           path = Path(sys.argv[1])
           updates = {"hw.lcd.width": "480", "hw.lcd.height": "854", "hw.lcd.density": "160",
-                     "hw.ramSize": "2560", "hw.cpu.ncore": "2", "disk.dataPartition.size": "3G",
+                     "hw.ramSize": "6144", "hw.cpu.ncore": "2", "disk.dataPartition.size": "3G",
                      "hw.camera.back": "none", "hw.camera.front": "none", "hw.gpu.enabled": "yes"}
           lines = [line for line in path.read_text().splitlines() if line.partition("=")[0].strip() not in updates]
           path.write_text("\n".join(lines + [f"{k}={v}" for k, v in updates.items()]) + "\n")
           PY
+          echo "Configured guest RAM: 6144 MiB"
           df -h "$ANDROID_AVD_HOME"
           "$adb" start-server
           "$emulator" -avd "$avd" -port 5556 -no-window -no-audio -no-boot-anim -no-snapshot \
-            -memory 2560 -cores 2 -accel on -gpu swiftshader -feature -Vulkan \
+            -memory 6144 -cores 2 -accel on -gpu swiftshader -feature -Vulkan \
             > "$RUNNER_TEMP/page-probe-emulator.log" 2>&1 &
           emulator_pid=$!
           cleanup() {
@@ -139,6 +140,7 @@ jobs:
           abis="$(timeout 15 "$adb" -s "$serial" shell getprop ro.product.cpu.abilist | tr -d '\r')"
           bridge="$(timeout 15 "$adb" -s "$serial" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
           printf 'Guest page size: %s\nGuest ABIs: %s\nNative bridge: %s\n' "$page" "$abis" "$bridge"
+          timeout 10 "$adb" -s "$serial" shell cat /proc/meminfo | grep -E '^(MemTotal|MemAvailable):'
           test "$page" = 16384
           [[ ",$abis," == *,arm64-v8a,* ]]
           "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
