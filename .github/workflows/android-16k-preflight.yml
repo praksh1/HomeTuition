@@ -1,4 +1,4 @@
-name: Android signed-out 16 KiB startup
+name: Android signed-out 16 KiB startup diagnostic
 "on":
   push:
     branches: [qa/android-16k-preflight-20261210]
@@ -153,44 +153,180 @@ jobs:
           timeout 90 "$adb" -s "$serial" shell am start -W -S -n "$activity" > "$RUNNER_TEMP/launch-result.txt"
           grep -Eq '^Status: ok[[:space:]]*$' "$RUNNER_TEMP/launch-result.txt"
           python3 - "$adb" "$serial" "$package" <<'PY'
+          import collections
+          import re
           import subprocess
           import sys
           import time
           import xml.etree.ElementTree as ET
           adb, serial, package = sys.argv[1:]
-          def call(*args):
+          def call(*args, limit=10):
               try:
-                  res = subprocess.run([adb,"-s",serial,*args],capture_output=True,timeout=12)
+                  result = subprocess.run([adb, "-s", serial, *args], capture_output=True, timeout=limit)
               except subprocess.TimeoutExpired:
                   return b""
-              return res.stdout if res.returncode == 0 else b""
-          def visible():
-              if not call("shell","uiautomator","dump","/data/local/tmp/c24-window.xml"):
-                  return False
+              return result.stdout if result.returncode == 0 else b""
+          def normalized(value):
+              return " ".join(value.casefold().replace("\u2019","'").replace("\u2018","'").split())
+          def text(data):
+              return data.decode("utf-8", "replace")
+          def scan_tree(root):
+              marks = set()
+              def scan(node, parent_clickable=False):
+                  owner = node.get("package", "")
+                  content = normalized(node.get("text","") + " " + node.get("content-desc",""))
+                  clickable = parent_clickable or node.get("clickable") == "true"
+                  if owner == package:
+                      marks.add("app-tree")
+                      if node.get("scrollable") == "true":
+                          marks.add("app-scrollable")
+                      if "open sign in" in content or "try again" in content or "retry connection" in content:
+                          marks.add("startup-recovery-landmark")
+                      if "teacher login" in content or "student login" in content:
+                          marks.add("role-login-landmark")
+                      resource = node.get("resource-id","").lower()
+                      if "splash" in resource:
+                          marks.add("app-splash")
+                      if "live learning, built around you" in content:
+                          marks.add("welcome-title")
+                      for role in ("teacher","student"):
+                          if "i'm a " + role in content or "i am a " + role in content:
+                              marks.add(role + "-label")
+                              if clickable:
+                                  marks.add(role + "-control")
+                  if owner in {"android","com.android.systemui","com.google.android.permissioncontroller","com.android.permissioncontroller","com.google.android.apps.nexuslauncher","com.android.launcher3"}:
+                      if owner in {"com.google.android.permissioncontroller","com.android.permissioncontroller"}:
+                          marks.add("permission-dialog")
+                      if owner == "android":
+                          marks.add("framework-tree")
+                      if re.search(r"page size|16\s*(kb|kib|k\b)|compatibility mode",content):
+                          marks.add("compatibility-dialog")
+                      if re.search(r"keeps stopping|isn.t responding|has stopped|app isn't responding",content):
+                          marks.add("os-crash-dialog")
+                      if re.search(r"swipe up to|got it|welcome to your|finish setting up",content):
+                          marks.add("system-intro")
+                  for child in node:
+                      scan(child, clickable if child.get("package","") == owner else False)
+              scan(root)
+              return marks
+          def focused():
+              windows = text(call("shell","dumpsys","window","windows"))
+              lines = [line for line in windows.splitlines() if re.search(r"mCurrentFocus\s*=",line)]
+              if not lines:
+                  # This Android release may expose the field only in the default window dump.
+                  broad = text(call("shell","dumpsys","window"))
+                  lines = [line for line in broad.splitlines() if re.search(r"mCurrentFocus\s*=",line)]
+              if any(package + "/" in line for line in lines):
+                  return "app"
+              if any(re.search(r"permissioncontroller|systemui|Application Error|Application Not Responding|Page size",line,re.I) for line in lines):
+                  return "system"
+              if any(re.search(r"launcher|quickstep",line,re.I) for line in lines):
+                  return "launcher"
+              return "other" if lines else "unknown"
+          seen = set()
+          pids = set()
+          focus_states = set()
+          tree_errors = collections.Counter()
+          samples = 0
+          last_pid = None
+          first_roles = None
+          same_session_roles = set()
+          scroll_attempts = 0
+          passed = False
+          end = time.monotonic() + 115
+          while time.monotonic() < end:
+              samples += 1
+              pid = call("shell","pidof","-s",package).strip()
+              current_focus = focused()
+              focus_states.add(current_focus)
+              if pid.isdigit():
+                  pids.add(pid)
+              tree = "/data/local/tmp/c24-diagnostic-" + str(samples) + ".xml"
+              status = call("shell","uiautomator","dump",tree, limit=15)
+              raw = call("exec-out","cat",tree) if b"dumped to" in status.lower() else b""
               try:
-                  root = ET.fromstring(call("exec-out","cat","/data/local/tmp/c24-window.xml"))
+                  root = ET.fromstring(raw)
+                  marks = scan_tree(root)
+                  tree_errors["valid"] += 1
               except ET.ParseError:
-                  return False
-              labels = set()
-              for node in root.iter("node"):
-                  if node.get("package") == package:
-                      for key in ("text","content-desc"):
-                          labels.add(" ".join(node.get(key,"").casefold().replace("\u2019","'").split()))
-              expected = ("i'm a teacher. create and run live classes", "i'm a student. find teachers and join classes")
-              return all(any(label.startswith(role) for label in labels) for role in expected)
-          deadline = time.monotonic()+130
-          while time.monotonic() < deadline:
-              if visible():
-                  break
-              time.sleep(2)
-          else:
-              sys.exit("The signed-out screen did not expose both expected role choices")
-          pid = call("shell","pidof","-s",package).strip()
-          if not pid.isdigit():
-              sys.exit("App process could not be verified")
-          time.sleep(5)
-          if call("shell","pidof","-s",package).strip() != pid or not visible():
-              sys.exit("The signed-out screen did not remain visible")
-          print("Verified both signed-out role controls twice in the same running process")
+                  tree_errors["invalid"] += 1
+                  marks = set()
+              seen.update(marks)
+              blocked = bool({"compatibility-dialog","permission-dialog","os-crash-dialog"} & marks)
+              in_app = bool(pid.isdigit() and current_focus == "app" and not blocked)
+              if pid != last_pid or not in_app:
+                  same_session_roles.clear()
+                  first_roles = None
+              if in_app:
+                  observed = {k for k in ("teacher-control","student-control") if k in marks}
+                  same_session_roles.update(observed)
+                  if len(same_session_roles)==2 and observed:
+                      if first_roles is not None and time.monotonic()-first_roles >= 5:
+                          passed = True
+                          break
+                      if first_roles is None:
+                          first_roles = time.monotonic()
+                  elif observed and "app-scrollable" in marks and scroll_attempts < 3:
+                      # Scroll only inside a known signed-out Fadko role view. Use
+                      # the scrollable element's own bounds on the actual display.
+                      for element in root.iter("node"):
+                          if element.get("package")!=package or element.get("scrollable")!="true":
+                              continue
+                          bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",element.get("bounds",""))
+                          if not bounds:
+                              continue
+                          l,t,r,b=map(int,bounds.groups())
+                          if r<=l or b-t<100:
+                              continue
+                          x=str((l+r)//2)
+                          high,low=str(t+(b-t)//4),str(t+3*(b-t)//4)
+                          start,stop=(low,high) if "teacher-control" in observed else (high,low)
+                          call("shell","input","swipe",x,start,x,stop,"440")
+                          scroll_attempts+=1
+                          seen.add("welcome-scroll")
+                          break
+              last_pid = pid
+              time.sleep(3)
+          # Crashes or background exits can occur between UI observations. Read a few fixed
+          # diagnostic categories only. Never emit Android logs, window titles or UI text.
+          crash = text(call("logcat","-d","-b","crash","-t","400"))
+          exits = text(call("shell","dumpsys","activity","exit-info",package))
+          flags = set()
+          if package in crash:
+              for label,rx in {"native-link":r"UnsatisfiedLinkError|dlopen failed|couldn't find DSO",
+                               "native-signal":r"Fatal signal|signal \d+ \(SIG",
+                               "js-exception":r"JavascriptException|ReactNativeJS",
+                               "java-exception":r"FATAL EXCEPTION",
+                               "bundle-load":r"Unable to load script|loadScriptFromAssets",
+                               "memory":r"OutOfMemoryError"}.items():
+                  if re.search(rx,crash,re.I):
+                      flags.add(label)
+          if pids:
+              matched = set()
+              for pid in sorted(pids)[:4]:
+                  diagnostics = text(call("logcat","-d","--pid="+pid.decode("ascii"),"-t","300"))
+                  for name, pattern in {
+                      "react-runtime-error":r"ReactNativeJS\s*:\s*(?:TypeError|ReferenceError|Invariant Violation|Error:)",
+                      "javascript-bundle-load-error":r"Unable to load script|Could not load.*(?:bundle|bytecode)",
+                      "fonts-load-error":r"font.*(?:failed to load|could not be loaded)",
+                      "android-link-error":r"UnsatisfiedLinkError|dlopen failed|couldn.t find DSO",
+                      "jni-error":r"JNI DETECTED ERROR|JNI_ERR returned",
+                      "native-module-missing":r"TurboModuleRegistry.*could not be found|Cannot find native module",
+                  }.items():
+                      if re.search(pattern,diagnostics,re.I):
+                          matched.add(name)
+              flags.update(matched)
+          if package in exits:
+              for code, name in ((3,"low-memory-exit"),(4,"crash-exit"),(5,"native-crash-exit"),(6,"anr-exit")):
+                  if re.search(r"\breason="+str(code)+r"\b",exits):
+                      flags.add(name)
+          print("Private diagnostics: samples=%d, readable_trees=%d, unreadable_trees=%d, app_processes_seen=%d, final_app_process_alive=%s" %
+                (samples,tree_errors["valid"],tree_errors["invalid"],len(pids),bool(call("shell","pidof","-s",package).strip().isdigit())))
+          print("Focus states:", ",".join(sorted(focus_states)))
+          print("Observed expected UI or OS categories:", ",".join(sorted(seen)) or "none")
+          print("Crash or exit categories:", ",".join(sorted(flags)) or "none-observed")
+          if not passed:
+              sys.exit("Signed-out welcome controls were not verified in the foreground")
+          print("Both signed-out role controls were observed in the same stable foreground app process")
           PY
-          printf 'Signed candidate installed on a 16,384-byte Android guest. Both welcome role choices were visible after a cold launch and remained visible five seconds later.\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Signed candidate installed on a 16,384-byte Android guest. Both actionable welcome role choices were observed in the same foreground app process after a cold launch, with a five-second stability check.\n' >> "$GITHUB_STEP_SUMMARY"
