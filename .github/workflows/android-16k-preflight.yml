@@ -1,4 +1,4 @@
-name: Android 16 KiB emulator preflight
+name: Android signed-out 16 KiB startup
 "on":
   push:
     branches: [qa/android-16k-preflight-20261210]
@@ -7,6 +7,7 @@ permissions: {}
 
 jobs:
   probe:
+    environment: fadko-c24-startup-20261210
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -38,71 +39,59 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -accel-check
           df -h "$ANDROID_HOME" "$RUNNER_TEMP"
 
-      - name: Build a disposable ARM64-only JNI probe
+      - name: Retrieve and verify the private APK
         shell: bash
+        env:
+          C24_APK_URL: ${{ secrets.C24_APK_URL }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/page-probe"
+          umask 077
+          target="$RUNNER_TEMP/candidate.apk"
+          python3 - "$target" <<'PY'
+          import hashlib
+          import http.client
+          import os
+          from pathlib import Path
+          import sys
+          from urllib.parse import urlsplit
+          def fetch():
+              url = urlsplit(os.environ.pop("C24_APK_URL"))
+              if (url.scheme != "https" or url.hostname not in {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+                      or url.username is not None or url.password is not None or url.port not in (None,443) or url.fragment):
+                  raise ValueError()
+              h = hashlib.sha256()
+              size = 0
+              conn = http.client.HTTPSConnection(url.hostname, timeout=40)
+              try:
+                  conn.request("GET", url.path + "?" + url.query)
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      raise ValueError()
+                  with Path(sys.argv[1]).open("xb") as out:
+                      while chunk := response.read(262144):
+                          size += len(chunk)
+                          if size > 65466969:
+                              raise ValueError()
+                          out.write(chunk)
+                          h.update(chunk)
+              finally:
+                  conn.close()
+              if size != 65466969 or h.hexdigest() != "ceb6c9e4cf02dd8b5708389f9e98fca28e6b563467436da602664805da12d8f8":
+                  raise ValueError()
+          try:
+              fetch()
+          except Exception:
+              sys.exit("Private APK retrieval or content verification failed")
+          print("Verified the complete signed candidate against the approved digest")
+          PY
+          unset C24_APK_URL
           bt="$ANDROID_HOME/build-tools/36.0.0"
-          platform="$ANDROID_HOME/platforms/android-36/android.jar"
-          mkdir -p "$dir"/{classes,dex,lib/arm64-v8a}
-          cd "$dir"
-          # Select an installed stable NDK; compile for the guest, not the runner.
-          ndk="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          test -x "$toolchain/aarch64-linux-android29-clang"
-          grep '^Pkg.Revision' "$ndk/source.properties"
-          cat > AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.pagesizeprobe" android:versionCode="1" android:versionName="1">
-            <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36"/>
-            <application android:label="Page size probe" android:allowBackup="false" android:extractNativeLibs="false">
-              <activity android:name=".ProbeActivity" android:exported="true"/>
-            </application>
-          </manifest>
-          XML
-          cat > ProbeActivity.java <<'JAVA'
-          package org.example.pagesizeprobe;
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.util.Log;
-          public final class ProbeActivity extends Activity {
-              private static native long nativePageBytes();
-              @Override public void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  System.loadLibrary("pageprobe");
-                  Log.i("Arm64PageProbe", "JNI_PAGE_BYTES=" + nativePageBytes());
-              }
-          }
-          JAVA
-          cat > probe.c <<'C'
-          #include <jni.h>
-          #include <unistd.h>
-          #ifndef __aarch64__
-          #error The probe must be compiled for ARM64.
-          #endif
-          JNIEXPORT jlong JNICALL
-          Java_org_example_pagesizeprobe_ProbeActivity_nativePageBytes(JNIEnv *env, jclass cls) {
-              (void)env;
-              (void)cls;
-              return (jlong)sysconf(_SC_PAGESIZE);
-          }
-          C
-          "$toolchain/aarch64-linux-android29-clang" -O2 -fPIC -shared probe.c -o lib/arm64-v8a/libpageprobe.so \
-            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-soname,libpageprobe.so
-          "$toolchain/llvm-readelf" -h lib/arm64-v8a/libpageprobe.so | grep 'Machine:.*AArch64'
-          javac --release 8 -cp "$platform" -d classes ProbeActivity.java
-          "$bt/d8" --min-api 29 --lib "$platform" --output dex classes/org/example/pagesizeprobe/ProbeActivity.class
-          "$bt/aapt2" link -o base.apk -I "$platform" --manifest AndroidManifest.xml
-          cp dex/classes.dex .
-          zip -q -0 base.apk classes.dex lib/arm64-v8a/libpageprobe.so
-          "$bt/zipalign" -P 16 -f 4 base.apk aligned.apk
-          keytool -genkeypair -keystore ephemeral.p12 -storetype PKCS12 -storepass sampleonly -keypass sampleonly \
-            -alias probe -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Disposable Android Probe'
-          "$bt/apksigner" sign --ks ephemeral.p12 --ks-pass pass:sampleonly --key-pass pass:sampleonly --out probe.apk aligned.apk
-          "$bt/apksigner" verify probe.apk
-          "$bt/zipalign" -c -P 16 4 probe.apk
+          "$bt/apksigner" verify --verbose --print-certs "$target" > "$RUNNER_TEMP/candidate-signer.txt"
+          grep -Fq 'Signer #1 certificate SHA-256 digest: 848734e4f8572ff4c3ad8d1b301499050e2de1bd4eb100d1cd392e20ba48b0c8' "$RUNNER_TEMP/candidate-signer.txt"
+          "$bt/zipalign" -c -P 16 4 "$target"
+          echo 'Verified APK signer and 16 KiB ZIP alignment'
 
-      - name: Boot, install and observe the native page size
+      - name: Boot and verify signed-out startup
         shell: bash
         run: |
           set -euo pipefail
@@ -132,11 +121,7 @@ jobs:
             > "$RUNNER_TEMP/page-probe-emulator.log" 2>&1 &
           emulator_pid=$!
           cleanup() {
-            rc=$?
-            if (( rc != 0 )); then
-              tail -n 70 "$RUNNER_TEMP/page-probe-emulator.log" || true
-              timeout 8 "$adb" -s "$serial" logcat -d -t 120 -s 'Arm64PageProbe:I' 'AndroidRuntime:E' '*:S' || true
-            fi
+            timeout 8 "$adb" -s "$serial" shell am force-stop com.fadko.app >/dev/null 2>&1 || true
             timeout 8 "$adb" -s "$serial" emu kill >/dev/null 2>&1 || true
             kill "$emulator_pid" 2>/dev/null || true
           }
@@ -156,18 +141,56 @@ jobs:
           printf 'Guest page size: %s\nGuest ABIs: %s\nNative bridge: %s\n' "$page" "$abis" "$bridge"
           test "$page" = 16384
           [[ ",$abis," == *,arm64-v8a,* ]]
-          timeout 150 "$adb" -s "$serial" install "$RUNNER_TEMP/page-probe/probe.apk"
-          timeout 15 "$adb" -s "$serial" logcat -c
-          launch="$(timeout 90 "$adb" -s "$serial" shell am start -W -n org.example.pagesizeprobe/.ProbeActivity)"
-          printf '%s\n' "$launch"
-          until_time=$((SECONDS + 45))
-          marker=""
-          while (( SECONDS < until_time )); do
-            log="$(timeout 10 "$adb" -s "$serial" logcat -d -v brief -s 'Arm64PageProbe:I' '*:S' | tr -d '\r')"
-            marker="$(printf '%s\n' "$log" | grep 'JNI_PAGE_BYTES=16384$' || true)"
-            if [[ -n "$marker" ]]; then break; fi
-            sleep 1
-          done
-          test -n "$marker"
-          printf '%s\n' "$marker"
-          printf 'Guest page size: %s bytes. The installed ARM64-only JNI app returned 16384 bytes.\n' "$page" >> "$GITHUB_STEP_SUMMARY"
+          "$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
+          "$adb" -s "$serial" shell wm dismiss-keyguard
+          target="$RUNNER_TEMP/candidate.apk"
+          timeout 150 "$adb" -s "$serial" install "$target" > "$RUNNER_TEMP/install-result.txt"
+          grep -Fxq 'Success' "$RUNNER_TEMP/install-result.txt"
+          package=com.fadko.app
+          activity="$(timeout 15 "$adb" -s "$serial" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d '\r' | tail -n1)"
+          [[ "$activity" == "$package/"* ]]
+          printf 'Verified install and resolved launcher\n'
+          timeout 90 "$adb" -s "$serial" shell am start -W -S -n "$activity" > "$RUNNER_TEMP/launch-result.txt"
+          grep -Eq '^Status: ok[[:space:]]*$' "$RUNNER_TEMP/launch-result.txt"
+          python3 - "$adb" "$serial" "$package" <<'PY'
+          import subprocess
+          import sys
+          import time
+          import xml.etree.ElementTree as ET
+          adb, serial, package = sys.argv[1:]
+          def call(*args):
+              try:
+                  res = subprocess.run([adb,"-s",serial,*args],capture_output=True,timeout=12)
+              except subprocess.TimeoutExpired:
+                  return b""
+              return res.stdout if res.returncode == 0 else b""
+          def visible():
+              if not call("shell","uiautomator","dump","/data/local/tmp/c24-window.xml"):
+                  return False
+              try:
+                  root = ET.fromstring(call("exec-out","cat","/data/local/tmp/c24-window.xml"))
+              except ET.ParseError:
+                  return False
+              labels = set()
+              for node in root.iter("node"):
+                  if node.get("package") == package:
+                      for key in ("text","content-desc"):
+                          labels.add(" ".join(node.get(key,"").casefold().replace("\u2019","'").split()))
+              expected = ("i'm a teacher. create and run live classes", "i'm a student. find teachers and join classes")
+              return all(any(label.startswith(role) for label in labels) for role in expected)
+          deadline = time.monotonic()+130
+          while time.monotonic() < deadline:
+              if visible():
+                  break
+              time.sleep(2)
+          else:
+              sys.exit("The signed-out screen did not expose both expected role choices")
+          pid = call("shell","pidof","-s",package).strip()
+          if not pid.isdigit():
+              sys.exit("App process could not be verified")
+          time.sleep(5)
+          if call("shell","pidof","-s",package).strip() != pid or not visible():
+              sys.exit("The signed-out screen did not remain visible")
+          print("Verified both signed-out role controls twice in the same running process")
+          PY
+          printf 'Signed candidate installed on a 16,384-byte Android guest. Both welcome role choices were visible after a cold launch and remained visible five seconds later.\n' >> "$GITHUB_STEP_SUMMARY"
